@@ -21,6 +21,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -49,6 +55,7 @@ import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
@@ -113,6 +120,7 @@ import androidx.glance.appwidget.updateAll
 import androidx.compose.ui.unit.DpSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -392,10 +400,12 @@ class NotifWorker(context: Context, params: WorkerParameters) : Worker(context, 
             ctx, text.hashCode(), remindIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        // Toucher la notification : ouvre la liste au niveau de l'élément
+        // Toucher la notification : ouvre la liste au niveau de l'élément,
+        // le fait clignoter et déroule sa description si elle était tronquée
         val openIntent = Intent(ctx, MainActivity::class.java).apply {
             putExtra("editList", list)
             putExtra("editItem", text)
+            putExtra("highlight", true)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
         val openPi = PendingIntent.getActivity(
@@ -973,6 +983,8 @@ class MainActivity : ComponentActivity() {
 
     // Demande reçue du bouton « + » du widget « Liste » : liste où créer
     private val pendingAdd = mutableStateOf<String?>(null)
+    // Élément à surligner (clignotement) après un tap sur la notification
+    private val pendingHighlight = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1010,7 +1022,7 @@ class MainActivity : ComponentActivity() {
                     .isAppearanceLightStatusBars = !dark
             }
             MaterialTheme(colorScheme = colors) {
-                App(store, pendingEdit, pendingAdd, themeMode) { mode ->
+                App(store, pendingEdit, pendingAdd, pendingHighlight, themeMode) { mode ->
                     themeMode.value = mode
                     store.setTheme(mode)
                 }
@@ -1039,6 +1051,9 @@ class MainActivity : ComponentActivity() {
         if (openDialog) {
             NotificationManagerCompat.from(this).cancel((list + item).hashCode())
         }
+        // Tap sur la notification : surlignage + déroulement de la description
+        pendingHighlight.value =
+            if (intent.getBooleanExtra("highlight", false)) item else null
         pendingEdit.value = Triple(list, item, openDialog)
     }
 }
@@ -1048,6 +1063,7 @@ fun App(
     store: LocalStore,
     pendingEdit: MutableState<Triple<String, String, Boolean>?>,
     pendingAdd: MutableState<String?>,
+    pendingHighlight: MutableState<String?>,
     themeMode: MutableState<Int>,
     onThemeChange: (Int) -> Unit
 ) {
@@ -1059,6 +1075,7 @@ fun App(
     var editRequest by remember { mutableStateOf<String?>(null) }
     var scrollRequest by remember { mutableStateOf<String?>(null) }
     var addRequest by remember { mutableStateOf<String?>(null) }
+    var highlightRequest by remember { mutableStateOf<String?>(null) }
     var tileMode by remember { mutableStateOf(store.getTile()) }
 
     // Recharge les données quand l'app revient au premier plan
@@ -1112,6 +1129,14 @@ fun App(
             openListName = listName
             addRequest = listName
             pendingAdd.value = null
+        }
+    }
+
+    // Tap sur la notification : l'élément clignote dans la liste
+    LaunchedEffect(pendingHighlight.value) {
+        pendingHighlight.value?.let { itemText ->
+            highlightRequest = itemText
+            pendingHighlight.value = null
         }
     }
 
@@ -1228,7 +1253,9 @@ fun App(
             addRequest = addRequest,
             onAddConsumed = { addRequest = null },
             scrollRequest = scrollRequest,
-            onScrollConsumed = { scrollRequest = null }
+            onScrollConsumed = { scrollRequest = null },
+            highlightRequest = highlightRequest,
+            onHighlightConsumed = { highlightRequest = null }
         )
     } else {
         HomeScreen(
@@ -1551,11 +1578,11 @@ fun HomeScreen(
             text = {
                 Column {
                     Text(
-                        "Tic-task 1.2 — 12 novembre 2026",
+                        "Tic-task 1.2.1 — 14 décembre 2026",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(t("Date de sortie : 12 novembre 2026", "Release date: November 12, 2026"))
+                    Text(t("Date de sortie : 14 décembre 2026", "Release date: December 14, 2026"))
                     Text(
                         t(
                             "Application de listes de tâches 100 % locale : " +
@@ -1879,7 +1906,9 @@ fun ListScreen(
     addRequest: String? = null,
     onAddConsumed: () -> Unit = {},
     scrollRequest: String? = null,
-    onScrollConsumed: () -> Unit = {}
+    onScrollConsumed: () -> Unit = {},
+    highlightRequest: String? = null,
+    onHighlightConsumed: () -> Unit = {}
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var editItem by remember { mutableStateOf<TaskItem?>(null) }
@@ -1919,6 +1948,24 @@ fun ListScreen(
             }
             if (position >= 0) listState.scrollToItem(position)
             onScrollConsumed()
+        }
+    }
+
+    // Élément venu d'une notification : clignote 3 secondes puis s'éteint.
+    // NB : deux effets séparés — si l'extinction était dans le même effet que
+    // la consommation, la remise à null de highlightRequest relancerait
+    // l'effet et annulerait le décompte (clignotement infini)
+    var highlighted by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(highlightRequest) {
+        if (highlightRequest != null) {
+            highlighted = highlightRequest
+            onHighlightConsumed()
+        }
+    }
+    LaunchedEffect(highlighted) {
+        if (highlighted != null) {
+            delay(3000)
+            highlighted = null
         }
     }
 
@@ -1979,7 +2026,8 @@ fun ListScreen(
             }
             itemsIndexed(todo, key = { _, item -> item.text }) { _, item ->
                 EntryRow(Modifier.animateItem(), item, onToggle,
-                    onEdit = { editItem = item }, onDelete = { deleteItem = item })
+                    onEdit = { editItem = item }, onDelete = { deleteItem = item },
+                    highlight = highlighted == item.text)
             }
             if (done.isNotEmpty()) {
                 item {
@@ -1992,7 +2040,8 @@ fun ListScreen(
                 }
                 itemsIndexed(done, key = { _, item -> item.text }) { _, item ->
                     EntryRow(Modifier.animateItem(), item, onToggle,
-                        onEdit = { editItem = item }, onDelete = { deleteItem = item })
+                        onEdit = { editItem = item }, onDelete = { deleteItem = item },
+                        highlight = highlighted == item.text)
                 }
             }
             item {
@@ -2081,18 +2130,49 @@ fun ListScreen(
     }
 }
 
-// Une ligne d'élément : case à cocher, nom + description, échéance, croix
+// Une ligne d'élément : case à cocher, nom + description (repliée à 3 lignes,
+// flèche pour dérouler), échéance, croix. « highlight » = clignotement quand
+// on arrive depuis une notification (déroule aussi la description)
 @Composable
 fun EntryRow(
     modifier: Modifier = Modifier,
     item: TaskItem,
     onToggle: (TaskItem) -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    highlight: Boolean = false
 ) {
+    // Description dépliée ? (mémorisée par élément ; forcée pendant le
+    // clignotement venu d'une notification)
+    var expanded by rememberSaveable(item.text) { mutableStateOf(false) }
+    // Arrivée depuis une notification : la description reste déroulée après
+    // le clignotement (l'utilisateur peut la replier avec la flèche ▲)
+    LaunchedEffect(highlight) {
+        if (highlight && item.desc.isNotBlank()) expanded = true
+    }
+    val isExpanded = expanded || highlight
+    // « La description dépasse-t-elle 3 lignes ? » — détecté au rendu du texte
+    var descOverflows by rememberSaveable(item.text) { mutableStateOf(false) }
+    // Fond clignotant (3 s) quand on vient d'une notification
+    val bgColor = if (highlight) {
+        val transition = rememberInfiniteTransition(label = "blink")
+        val alpha by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(400),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "blinkAlpha"
+        )
+        MaterialTheme.colorScheme.primary.copy(alpha = alpha)
+    } else {
+        Color.Transparent
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .background(bgColor)
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2120,8 +2200,29 @@ fun EntryRow(
                     color = if (item.checked)
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                     else
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    // Repliée à 3 lignes par défaut ; déroulée via la flèche
+                    maxLines = if (isExpanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (!isExpanded) descOverflows = result.hasVisualOverflow
+                    }
                 )
+                // Flèche « dérouler/replier », visible seulement si utile
+                if (descOverflows || isExpanded) {
+                    Icon(
+                        if (isExpanded) Icons.Filled.KeyboardArrowUp
+                        else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = if (isExpanded)
+                            t("Replier la description", "Collapse description")
+                        else
+                            t("Dérouler la description", "Expand description"),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(start = 0.dp, top = 0.dp)
+                            .clickable { expanded = !expanded }
+                    )
+                }
             }
         }
         if (item.due != null) {
@@ -2535,6 +2636,8 @@ fun EntryDialog(
                     }
                     due = cal.timeInMillis
                     showDatePicker = false
+                    // Enchaîne directement sur le choix de l'heure
+                    showTimePicker = true
                 }) { Text("OK") }
             },
             dismissButton = {
